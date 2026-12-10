@@ -237,6 +237,9 @@ class nixlLocalSection : public nixlMemSection {
                                        const backend_set_t &backends,
                                        const nixl_reg_dlist_t &mem_elms) const;
 
+        void
+        clear();
+
         ~nixlLocalSection();
 };
 

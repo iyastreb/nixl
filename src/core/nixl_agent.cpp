@@ -273,6 +273,14 @@ nixlXferReqH::updateRequestStats(nixlTelemetry *telemetry_pub,
         telemetry.xferDuration = duration;
     }
 
+    if (stat_status != NIXL_TELEMETRY_POST) {
+        // A backend that changes the data reports the bytes that it really moved.
+        size_t bytes = 0;
+        if (engine->getXferBytes(backendHandle, bytes) == NIXL_SUCCESS) {
+            telemetry.totalBytes = bytes;
+        }
+    }
+
     if (telemetry_pub && (stat_status != NIXL_TELEMETRY_POST)) {
         telemetry_pub->addXferStats(
             duration, backendOp == NIXL_WRITE, telemetry.totalBytes, telemetry.postDuration);
@@ -427,6 +435,12 @@ nixlAgentData::~nixlAgentData() {
     // Runs before any member is destroyed, so no metadata backend thread can
     // still be in the caches below.
     md_.stop();
+
+    remoteSections_.clear();
+    localSection_.clear();
+    for (auto it = backendEnginesOrder_.rbegin(); it != backendEnginesOrder_.rend(); ++it) {
+        backendEngines_.erase(*it);
+    }
 }
 
 /*** nixlAgent implementation ***/
@@ -539,6 +553,7 @@ nixlAgent::createBackend(const nixl_backend_t &type,
     init_params.syncMode = data->config_.syncMode;
     init_params.enableTelemetry_ = (data->telemetry_ != nullptr);
     init_params.notifSink = &data->notifDispatcher_;
+    init_params.backendRegistry = data.get();
 
     auto trace_sink =
         data->backendTraceSinks_.makeSink(data->tracer(), type, data->telemetry_.get());
@@ -619,6 +634,7 @@ nixlAgent::createBackend(const nixl_backend_t &type,
 
     data->backendTraceSinks_.adopt(type, std::move(trace_sink), *backend);
     data->backendEngines_.try_emplace(type, std::move(backend));
+    data->backendEnginesOrder_.push_back(type);
     data->backendIds_.add(data->backendEngines_[type].get());
 
     // TODO: Check if backend supports ProgThread
@@ -863,7 +879,15 @@ nixlAgentData::prepXferDlist(const std::string &agent_name,
 
     for (const auto &backend : *backend_set) {
         nixl_meta_stride_dlist_t dlist(descs.getType());
-        if (section.populate(descs, backend, dlist) == NIXL_SUCCESS) {
+        auto status = section.populate(descs, backend, dlist);
+        if (status != NIXL_SUCCESS && !init_side) {
+            // The remote agent may have registered the memory only with the backend that
+            // this one builds on.
+            if (nixlBackendEngine *transport = backend->getTransportBackend()) {
+                status = section.populate(descs, transport, dlist);
+            }
+        }
+        if (status == NIXL_SUCCESS) {
             NIXL_DEBUG << "backend " << backend->getType() << ": prepared " << descs.descCount()
                        << " descriptors into " << dlist.descCount() << " strides";
 
@@ -1947,6 +1971,18 @@ nixlAgentData::invalidateRemoteMDLocked(const std::string &remote_agent) {
     return ret;
 }
 
+nixlBackendEngine *
+nixlAgentData::findBackend(const nixl_backend_t &type) {
+    const auto it = backendEngines_.find(type);
+    return it != backendEngines_.end() ? it->second.get() : nullptr;
+}
+
+void
+nixlAgentData::invokeLocked(const std::function<void()> &function) {
+    NIXL_SHARED_LOCK_GUARD(lock);
+    function();
+}
+
 // Relocated from the former nixl_listener.cpp (shared cache helpers used by the
 // load/invalidate paths).
 nixl_status_t
@@ -2117,7 +2153,14 @@ nixlAgentData::selectBackendAndPopulateDescs(const nixl_opt_args_t *extra_params
         }
         // If populate fails, it clears the resp before return
         const auto ret1 = localSection_.populate(local_descs, backend, initiator_descs);
-        const auto ret2 = remote_section.populate(remote_descs, backend, target_descs);
+        auto ret2 = remote_section.populate(remote_descs, backend, target_descs);
+        if (ret2 != NIXL_SUCCESS) {
+            // The remote agent may have registered the memory only with the backend that
+            // this one builds on.
+            if (nixlBackendEngine *transport = backend->getTransportBackend()) {
+                ret2 = remote_section.populate(remote_descs, transport, target_descs);
+            }
+        }
 
         if ((ret1 == NIXL_SUCCESS) && (ret2 == NIXL_SUCCESS)) {
             NIXL_DEBUG << "Selected backend: " << backend->getType();

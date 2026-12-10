@@ -325,5 +325,21 @@ class nixlBackendEngine {
             NIXL_DEBUG << "backend '" << backendType
                        << "' does not support canceling transfer requests";
         }
+
+        // The bytes that a transfer which finished with success really moved, for a backend
+        // where they differ from the size of the descriptors, such as one that compresses.
+        // The agent reports them as the totalBytes of the transfer's telemetry.
+        virtual nixl_status_t
+        getXferBytes(nixlBackendReqH *, size_t &) const {
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
+
+        // The backend of the same agent that this backend builds on, if any. For the remote
+        // side of a transfer, the agent then also accepts memory that the remote agent
+        // registered with that backend only, and passes that backend's metadata.
+        virtual nixlBackendEngine *
+        getTransportBackend() const {
+            return nullptr;
+        }
 };
 #endif

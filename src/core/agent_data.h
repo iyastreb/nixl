@@ -36,7 +36,7 @@ using backend_list_t = std::vector<nixlBackendEngine*>;
 // sees of the agent: serialization, cache load and invalidation, nothing else.
 // Preserve the grandfathered 8-space class layout below.
 // clang-format off
-class nixlAgentData final : public nixlMetadataContext {
+class nixlAgentData final : public nixlMetadataContext, public nixlBackendRegistry {
     private:
         const std::string name_;
         const nixlAgentConfig config_;
@@ -77,6 +77,7 @@ class nixlAgentData final : public nixlMetadataContext {
         nixlBackendIds backendIds_;
         std::unordered_map<nixl_backend_t, nixl_blob_t> connMd_;
         backend_map_t backendEngines_;
+        std::vector<nixl_backend_t> backendEnginesOrder_;
         // Owning shared_ptr per registration generation; weak refs in handles expire on
         // invalidation or re-registration.
         std::unordered_map<std::string, std::shared_ptr<nixlRemoteSection>> remoteSections_;
@@ -100,6 +101,12 @@ class nixlAgentData final : public nixlMetadataContext {
 
         nixl_status_t
         invalidateRemoteMDLocked(const std::string &remote_name);
+
+        [[nodiscard]] nixlBackendEngine *
+        findBackend(const nixl_backend_t &type) override;
+
+        void
+        invokeLocked(const std::function<void()> &function) override;
 
         nixl_status_t
         loadConnInfo(const std::string &remote_name,

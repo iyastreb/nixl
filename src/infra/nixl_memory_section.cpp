@@ -495,13 +495,20 @@ nixl_status_t nixlLocalSection::serializePartial(nixlSerDes* serializer,
     return ret;
 }
 
-nixlLocalSection::~nixlLocalSection() {
+void
+nixlLocalSection::clear() {
     for (auto &[sec_key, dlist] : sectionMap) {
         nixlBackendEngine* eng = sec_key.second;
         for (auto &elm : dlist) {
             eng->deregisterMem(elm.metadataP);
         }
     }
+    sectionMap.clear();
+    memToBackend = {};
+}
+
+nixlLocalSection::~nixlLocalSection() {
+    clear();
 }
 
 /*** Class nixlRemoteSection implementation ***/

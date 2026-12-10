@@ -32,10 +32,10 @@
 class nixlNotifDispatcher final : public nixlBackendNotifSink {
 public:
     [[nodiscard]] nixl_status_t
-    add(std::string_view prefix, std::shared_ptr<nixlNotifCallback> callback);
+    add(std::string_view prefix, std::shared_ptr<nixlNotifCallback> callback) override;
 
     [[nodiscard]] nixl_status_t
-    remove(std::string_view prefix) noexcept;
+    remove(std::string_view prefix) noexcept override;
 
     // True when a callback matched; that callback then owns the notification.
     [[nodiscard]] bool

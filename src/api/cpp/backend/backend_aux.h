@@ -18,6 +18,8 @@
 #define __BACKEND_AUX_H_
 
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -27,15 +29,39 @@
 #include "common/nixl_time.h"
 
 class nixlBackendTraceSink;
+class nixlNotifCallback;
 
-// Receive-only interface to the agent's notification callback registry.
+// Interface to the agent's notification callback registry.
 class nixlBackendNotifSink {
 public:
     virtual ~nixlBackendNotifSink() = default;
 
+    [[nodiscard]] virtual nixl_status_t
+    add(std::string_view prefix, std::shared_ptr<nixlNotifCallback> callback) = 0;
+
+    [[nodiscard]] virtual nixl_status_t
+    remove(std::string_view prefix) noexcept = 0;
+
     // False means the plugin should queue the unchanged notification for getNotifs().
     [[nodiscard]] virtual bool
     dispatch(std::string_view remote_agent, std::string_view message) const noexcept = 0;
+};
+
+class nixlBackendEngine;
+
+// Lets a backend build on another backend of its agent.
+class nixlBackendRegistry {
+public:
+    virtual ~nixlBackendRegistry() = default;
+
+    // The agent's backend of the given type, or nullptr if there is none.
+    [[nodiscard]] virtual nixlBackendEngine *
+    findBackend(const nixl_backend_t &type) = 0;
+
+    // Runs the function under the agent's lock, as the agent runs a transfer call. It is for
+    // a thread of a backend that calls another backend of the agent.
+    virtual void
+    invokeLocked(const std::function<void()> &function) = 0;
 };
 
 namespace nixl::trace {
@@ -80,7 +106,8 @@ class nixlBackendInitParams {
         nixl_thread_sync_t syncMode;
         bool enableTelemetry_ = false;
         nixlBackendTraceSink *traceSink = nullptr;
-        const nixlBackendNotifSink *notifSink = nullptr;
+        nixlBackendNotifSink *notifSink = nullptr;
+        nixlBackendRegistry *backendRegistry = nullptr;
 };
 
 // Pure virtual class to have a common pointer type

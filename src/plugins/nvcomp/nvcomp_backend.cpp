@@ -40,6 +40,7 @@ using nixl::nvcomp::decodeRequest;
 using nixl::nvcomp::encodeRequest;
 
 constexpr char stream_key[] = "cuda_stream";
+constexpr char transport_key[] = "transport";
 constexpr char dtype_key[] = "data_type";
 constexpr char algorithm_key[] = "compression_algorithm";
 constexpr char alignment_key[] = "alignment_bytes";
@@ -119,6 +120,13 @@ struct nixlNvcompEngine::initConfig {
         }
         advertised = getPluginParams();
         advertised.at(stream_key) = std::move(value);
+
+        if (supplied) {
+            const auto found = supplied->find(transport_key);
+            if (found != supplied->end()) {
+                transport = found->second;
+            }
+        }
     }
 
     const nixlBackendInitParams *
@@ -131,6 +139,7 @@ struct nixlNvcompEngine::initConfig {
     nixl_b_params_t advertised;
     owned_stream_t ownedStream;
     cudaStream_t stream = nullptr;
+    nixl_backend_t transport; // Empty for the local codec only
 };
 
 class nixlNvcompEngine::request final : public nixlBackendReqH {
@@ -175,12 +184,20 @@ nixlNvcompEngine::nixlNvcompEngine(const nixlBackendInitParams *init_params)
     : nixlNvcompEngine(initConfig(*init_params)) {}
 
 nixlNvcompEngine::nixlNvcompEngine(initConfig config)
-    : nixlBackendEngine(config.backendParams(),
-                        nixl_backend_capability_t::LOCAL | nixl_backend_capability_t::TRANSFORM),
+    : nixlPipelineEngine(
+          config.backendParams(),
+          nixl_backend_capability_t::LOCAL | nixl_backend_capability_t::TRANSFORM |
+              (config.transport.empty() ? nixl_backend_capability_t::NONE : pipelineCapabilities)),
       ownedStream_(std::move(config.ownedStream)),
-      codec_(config.stream) {}
+      codec_(config.stream) {
+    if (!config.transport.empty()) {
+        initPipeline(config.params, config.transport, getSupportedMems(), getCustomParams());
+    }
+}
 
-nixlNvcompEngine::~nixlNvcompEngine() = default;
+nixlNvcompEngine::~nixlNvcompEngine() {
+    stopPipeline();
+}
 
 void
 nixlNvcompEngine::streamDeleter::operator()(cudaStream_t stream) const noexcept {
@@ -248,47 +265,17 @@ nixlNvcompEngine::registerMem(const nixlBlobDesc &mem,
         attrs.device != codec_.device()) {
         return NIXL_ERR_INVALID_PARAM;
     }
-    out = new (std::nothrow) nixlBackendMD(true);
-    return out ? NIXL_SUCCESS : NIXL_ERR_BACKEND;
+    return nixlPipelineEngine::registerMem(mem, type, out);
 }
 
 nixl_status_t
-nixlNvcompEngine::deregisterMem(nixlBackendMD *meta) {
-    delete meta;
-    return NIXL_SUCCESS;
-}
-
-nixl_status_t
-nixlNvcompEngine::connect(const std::string &remote_agent) {
-    return remote_agent == localAgent ? NIXL_SUCCESS : NIXL_ERR_NOT_SUPPORTED;
-}
-
-nixl_status_t
-nixlNvcompEngine::disconnect(const std::string &remote_agent) {
-    return connect(remote_agent);
-}
-
-nixl_status_t
-nixlNvcompEngine::loadLocalMD(nixlBackendMD *input, nixlBackendMD *&output) {
-    output = input;
-    return NIXL_SUCCESS;
-}
-
-nixl_status_t
-nixlNvcompEngine::unloadMD(nixlBackendMD *) {
-    // Loopback metadata is an alias of the registration token.
-    return NIXL_SUCCESS;
-}
-
-nixl_status_t
-nixlNvcompEngine::prepXfer(const nixl_xfer_op_t &operation,
-                           const nixl_meta_dlist_t &local,
-                           const nixl_meta_dlist_t &remote,
-                           const std::string &remote_agent,
-                           nixlBackendReqH *&handle,
-                           const nixl_opt_b_args_t *opt_args) const {
+nixlNvcompEngine::codecPrepXfer(nixl_xfer_op_t operation,
+                                const nixl_meta_dlist_t &local,
+                                const nixl_meta_dlist_t &remote,
+                                nixlBackendReqH *&handle,
+                                const nixl_opt_b_args_t *opt_args) const {
     handle = nullptr;
-    if (remote_agent != localAgent || (operation != NIXL_READ && operation != NIXL_WRITE)) {
+    if (operation != NIXL_READ && operation != NIXL_WRITE) {
         return NIXL_ERR_NOT_SUPPORTED;
     }
     if (local.getType() != VRAM_SEG || remote.getType() != VRAM_SEG || local.descCount() == 0 ||
@@ -351,12 +338,11 @@ nixlNvcompEngine::prepXfer(const nixl_xfer_op_t &operation,
 }
 
 nixl_status_t
-nixlNvcompEngine::postXfer(const nixl_xfer_op_t &,
-                           const nixl_meta_dlist_t &,
-                           const nixl_meta_dlist_t &,
-                           const std::string &,
-                           nixlBackendReqH *&handle,
-                           const nixl_opt_b_args_t *opt_args) const {
+nixlNvcompEngine::codecPostXfer(nixl_xfer_op_t,
+                                const nixl_meta_dlist_t &,
+                                const nixl_meta_dlist_t &,
+                                nixlBackendReqH *&handle,
+                                const nixl_opt_b_args_t *opt_args) const {
     if (!handle || (opt_args && !opt_args->customParam.empty())) {
         return NIXL_ERR_INVALID_PARAM;
     }
@@ -364,12 +350,23 @@ nixlNvcompEngine::postXfer(const nixl_xfer_op_t &,
 }
 
 nixl_status_t
-nixlNvcompEngine::checkXfer(nixlBackendReqH *handle) const {
-    return handle ? static_cast<request *>(handle)->poll() : NIXL_ERR_INVALID_PARAM;
+nixlNvcompEngine::codecCheckXfer(nixlBackendReqH *handle, size_t *encoded_bytes) const {
+    if (!handle) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
+    auto *codec_request = static_cast<request *>(handle);
+    const auto status = codec_request->poll();
+    if (status == NIXL_SUCCESS && encoded_bytes) {
+        *encoded_bytes = 0;
+        for (const auto &write : codec_request->writes) {
+            *encoded_bytes += write->encodedBytes();
+        }
+    }
+    return status;
 }
 
 nixl_status_t
-nixlNvcompEngine::releaseReqH(nixlBackendReqH *handle) const {
+nixlNvcompEngine::codecReleaseReqH(nixlBackendReqH *handle) const {
     const std::lock_guard lock(requestsMutex_);
     const auto it = requests_.find(handle);
     if (it == requests_.end()) {

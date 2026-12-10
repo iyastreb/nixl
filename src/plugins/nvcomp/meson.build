@@ -97,9 +97,24 @@ nvcomp_codec_dep = declare_dependency(
     dependencies: [nvcomp_dep, cuda_dep, nixl_common_dep],
 )
 
+# The compress, transfer, decompress pipeline for transfers to another agent.
+nvcomp_pipeline_dir = '../../../runtime/ops/src'
+
 nvcomp_engine_lib = static_library('nvcomp_engine',
     'nvcomp_backend.cpp',
-    include_directories: [nixl_inc_dirs, utils_inc_dirs],
+    'pipeline_engine.cpp',
+    nvcomp_pipeline_dir / 'core/storage_runtime.cpp',
+    nvcomp_pipeline_dir / 'core/symmetric_runtime.cpp',
+    nvcomp_pipeline_dir / 'utils/codec_options.cpp',
+    include_directories: [
+        nixl_inc_dirs,
+        utils_inc_dirs,
+        include_directories(
+            nvcomp_pipeline_dir / 'core',
+            nvcomp_pipeline_dir / 'utils',
+            nvcomp_pipeline_dir / 'api/cpp',
+        ),
+    ],
     dependencies: [nixl_infra, nvcomp_codec_dep],
     pic: true,
 )
@@ -112,7 +127,7 @@ nvcomp_engine_dep = declare_dependency(
 nvcomp_backend_lib = shared_library('NVCOMP',
     'nvcomp_plugin.cpp',
     objects: [
-        nvcomp_engine_lib.extract_objects('nvcomp_backend.cpp'),
+        nvcomp_engine_lib.extract_all_objects(recursive: false),
         nvcomp_codec_lib.extract_objects('nvcomp_codec.cpp', 'nvcomp_kernels.cu'),
     ],
     include_directories: [nixl_inc_dirs, utils_inc_dirs],

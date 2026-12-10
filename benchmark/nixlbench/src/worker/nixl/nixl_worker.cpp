@@ -144,6 +144,11 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
     seg_type = GET_SEG_TYPE(isInitiator());
 
 #if HAVE_CUDA
+    if (xferBenchConfig::usesCompBackend()) {
+        // There is one VRAM allocation device per peer. Select it before NVCOMP and its
+        // staging pool bind themselves to the current device.
+        CHECK_CUDA_ERROR(cudaSetDevice(0), "Failed to select the compression device");
+    }
     if ((xferBenchConfig::initiator_seg_type == "VRAM") ||
         (xferBenchConfig::target_seg_type == "VRAM")) {
         initCudaContext();
@@ -166,12 +171,16 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
     nixlAgentConfig dev_meta;
     dev_meta.useProgThread = enable_pt;
     dev_meta.syncMode = sync_mode;
+    // The transfer telemetry has the compressed size, for the compression ratio.
+    dev_meta.captureTelemetry = xferBenchConfig::usesCompBackend();
 
     agent = new nixlAgent(name, dev_meta);
 
     agent->getAvailPlugins(plugins);
 
-    backend_name = xferBenchConfig::backend;
+    // NVCOMP uses UCX as its transport, which is created and configured first.
+    backend_name =
+        xferBenchConfig::usesCompBackend() ? XFERBENCH_BACKEND_UCX : xferBenchConfig::backend;
     if (xferBenchConfig::backend_mems.empty()) {
         std::cerr << "NIXLBench backend '" << backend_name
                   << "' is not available or reports no supported memory types" << std::endl;
@@ -199,7 +208,7 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
                   << std::endl;
     }
 
-    if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_UCX)) {
+    if (backend_name == XFERBENCH_BACKEND_UCX) {
         if (device_proxy) {
             // UCX host atomics need err-mode none.
             backend_params["ucx_error_handling_mode"] = "none";
@@ -513,6 +522,13 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
             !engine_mems.empty()) {
             xferBenchConfig::backend_mems = engine_mems;
         }
+    }
+    if (xferBenchConfig::usesCompBackend()) {
+        // NVCOMP sends compressed data over the transport created before it. It replaces the
+        // transport as the backend of the registrations and transfers of the benchmark.
+        const nixl_b_params_t params{{"transport", backend_name}};
+        CHECK_NIXL_ERROR(agent->createBackend(XFERBENCH_BACKEND_NVCOMP, params, backend_engine),
+                         "Failed to create NVCOMP");
     }
 }
 
@@ -1578,7 +1594,40 @@ xferBenchNixlWorker::exchangeMetadata() {
         }
     }
 
-    return ret;
+    if (ret < 0 || !xferBenchConfig::usesCompBackend()) {
+        return ret;
+    }
+
+    // The NVCOMP pipeline also needs the initiator's metadata on the target, which confirms
+    // each transfer and sends the data of a READ.
+    const int peer = IS_PAIRWISE_AND_SG() ? rt->getRank() +
+            (isInitiator() ? xferBenchConfig::num_initiator_dev :
+                             -xferBenchConfig::num_target_dev) :
+                                            (isInitiator() ? 1 : 0);
+    if (isInitiator()) {
+        std::string local_metadata;
+        agent->getLocalMD(local_metadata);
+        meta_sz = local_metadata.size();
+        rt->sendInt(&meta_sz, peer);
+        rt->sendChar(local_metadata.data(), meta_sz, peer);
+    } else if (isTarget()) {
+        if (rt->recvInt(&meta_sz, peer) < 0) {
+            std::cerr << "NIXL: failed to receive metadata size" << std::endl;
+            return -1;
+        }
+        std::string remote_metadata(meta_sz, '\0');
+        if (rt->recvChar(remote_metadata.data(), meta_sz, peer) < 0) {
+            std::cerr << "NIXL: failed to receive metadata" << std::endl;
+            return -1;
+        }
+        const nixl_status_t status = agent->loadRemoteMD(remote_metadata, remote_agent_name);
+        if (status != NIXL_SUCCESS) {
+            std::cerr << "NIXL: loadRemoteMD failed: " << nixlEnumStrings::statusStr(status)
+                      << std::endl;
+            return -1;
+        }
+    }
+    return 0;
 }
 
 /**
@@ -2221,6 +2270,20 @@ execTransferLoop(nixlAgent *agent,
             completed++;
             thread_stats.transfer_duration.add(nixlTime::getUs() - slots[s].post_ts);
             slots[s].in_flight = false;
+            if (xferBenchConfig::usesCompBackend()) {
+                nixl_xfer_telem_t telemetry;
+                rc = agent->getXferTelemetry(slots[s].req, telemetry);
+                if (rc != NIXL_SUCCESS) [[unlikely]] {
+                    std::cerr << "getXferTelemetry failed: " << nixlEnumStrings::statusStr(rc)
+                              << std::endl;
+                    cleanupSlots(agent, backend_engine, slots);
+                    return -1;
+                }
+                thread_stats.payload_bytes += telemetry.totalBytes;
+                for (const auto &iov : slots[s].local_iov) {
+                    thread_stats.logical_bytes += iov.len;
+                }
+            }
 
             if (issued >= num_iter) {
                 continue;
@@ -2291,6 +2354,11 @@ execTransfer(nixlAgent *agent,
         std::string target = xferBenchConfig::isStorageBackend() ? "initiator" : "target";
         if (!xferBenchConfig::isStorageBackend()) {
             params.notif = "0xBEEF";
+        }
+        if (xferBenchConfig::usesCompBackend()) {
+            // A transforming backend needs explicit selection.
+            params.backends.push_back(backend_engine);
+            params.customParam = "data_type=UCHAR\ncompression_algorithm=ANS\n";
         }
 
         int result = execTransferLoop(agent,

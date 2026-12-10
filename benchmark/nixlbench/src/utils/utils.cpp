@@ -146,8 +146,9 @@ NB_ARG_STRING(runtime_type,
 NB_ARG_STRING(worker_type, XFERBENCH_WORKER_NIXL, "Type of worker [nixl, nvshmem]");
 NB_ARG_STRING(backend,
               XFERBENCH_BACKEND_UCX,
-              "Name of NIXL backend [UCX, GDS, GDS_MT, AIS, POSIX, GPUNETIO, MOONCAKE, HF3FS, OBJ, "
-              "REDIS, WQS, GUSLI, AZURE_BLOB, DOCA_MEMOS, DAOS] (only used with nixl worker)");
+              "Name of NIXL backend [UCX, NVCOMP, GDS, GDS_MT, AIS, POSIX, GPUNETIO, MOONCAKE, "
+              "HF3FS, OBJ, REDIS, WQS, GUSLI, AZURE_BLOB, DOCA_MEMOS, DAOS] (only used with nixl "
+              "worker)");
 NB_ARG_STRING(initiator_seg_type,
               XFERBENCH_SEG_TYPE_DRAM,
               "Type of memory segment for initiator [DRAM, VRAM]. Note: the backend must support "
@@ -1072,6 +1073,17 @@ xferBenchConfig::loadParams(void) {
     posix_api_type = NB_ARG(posix_api_type);
     storage_enable_direct = NB_ARG(storage_enable_direct);
     recreate_xfer = NB_ARG(recreate_xfer);
+    if (usesCompBackend()) {
+        if (!HAVE_CUDA || worker_type != XFERBENCH_WORKER_NIXL || use_device_api ||
+            op_type == XFERBENCH_OP_QUERY || initiator_seg_type != XFERBENCH_SEG_TYPE_VRAM ||
+            target_seg_type != XFERBENCH_SEG_TYPE_VRAM || num_initiator_dev != 1 ||
+            num_target_dev != 1) {
+            std::cerr << "Backend NVCOMP needs CUDA and one VRAM device per peer" << std::endl;
+            return -1;
+        }
+        // The compression pipeline runs a request once.
+        recreate_xfer = true;
+    }
     reregister_mem = NB_ARG(reregister_mem);
     prepared_xfer = NB_ARG(prepared_xfer);
     use_hugepages = NB_ARG(use_hugepages);
@@ -1993,6 +2005,12 @@ xferBenchUtils::printStats(bool is_target,
                   << std::endl;
         // clang-format on
     }
+    if (!is_target && stats.payload_bytes != 0) {
+        const auto ratio = static_cast<double>(stats.logical_bytes) / stats.payload_bytes;
+        std::cout << "Timed payload bytes " << stats.payload_bytes << ", logical bytes "
+                  << stats.logical_bytes << ", compression ratio " << std::setprecision(6) << ratio
+                  << std::endl;
+    }
 }
 
 bool
@@ -2541,6 +2559,8 @@ xferBenchStats::clear() {
     prepare_duration.clear();
     post_duration.clear();
     transfer_duration.clear();
+    logical_bytes = 0;
+    payload_bytes = 0;
 }
 
 void
@@ -2549,6 +2569,8 @@ xferBenchStats::add(const xferBenchStats &other) {
     prepare_duration.add(other.prepare_duration);
     post_duration.add(other.post_duration);
     transfer_duration.add(other.transfer_duration);
+    logical_bytes += other.logical_bytes;
+    payload_bytes += other.payload_bytes;
 }
 
 void

@@ -23,10 +23,10 @@
 #include <type_traits>
 #include <unordered_map>
 
-#include "backend/backend_engine.h"
 #include "nvcomp_codec.h"
+#include "pipeline_engine.h"
 
-class nixlNvcompEngine final : public nixlBackendEngine {
+class nixlNvcompEngine final : public nixlPipelineEngine {
 public:
     explicit nixlNvcompEngine(const nixlBackendInitParams *init_params);
     ~nixlNvcompEngine() override;
@@ -39,36 +39,24 @@ public:
 
     nixl_status_t
     registerMem(const nixlBlobDesc &mem, const nixl_mem_t &type, nixlBackendMD *&out) override;
-    nixl_status_t
-    deregisterMem(nixlBackendMD *meta) override;
 
+protected:
     nixl_status_t
-    connect(const std::string &remote_agent) override;
+    codecPrepXfer(nixl_xfer_op_t operation,
+                  const nixl_meta_dlist_t &local,
+                  const nixl_meta_dlist_t &remote,
+                  nixlBackendReqH *&handle,
+                  const nixl_opt_b_args_t *opt_args) const override;
     nixl_status_t
-    disconnect(const std::string &remote_agent) override;
+    codecPostXfer(nixl_xfer_op_t operation,
+                  const nixl_meta_dlist_t &local,
+                  const nixl_meta_dlist_t &remote,
+                  nixlBackendReqH *&handle,
+                  const nixl_opt_b_args_t *opt_args) const override;
     nixl_status_t
-    loadLocalMD(nixlBackendMD *input, nixlBackendMD *&output) override;
+    codecCheckXfer(nixlBackendReqH *handle, size_t *encoded_bytes) const override;
     nixl_status_t
-    unloadMD(nixlBackendMD *input) override;
-
-    nixl_status_t
-    prepXfer(const nixl_xfer_op_t &operation,
-             const nixl_meta_dlist_t &local,
-             const nixl_meta_dlist_t &remote,
-             const std::string &remote_agent,
-             nixlBackendReqH *&handle,
-             const nixl_opt_b_args_t *opt_args) const override;
-    nixl_status_t
-    postXfer(const nixl_xfer_op_t &operation,
-             const nixl_meta_dlist_t &local,
-             const nixl_meta_dlist_t &remote,
-             const std::string &remote_agent,
-             nixlBackendReqH *&handle,
-             const nixl_opt_b_args_t *opt_args) const override;
-    nixl_status_t
-    checkXfer(nixlBackendReqH *handle) const override;
-    nixl_status_t
-    releaseReqH(nixlBackendReqH *handle) const override;
+    codecReleaseReqH(nixlBackendReqH *handle) const override;
 
 private:
     struct initConfig;

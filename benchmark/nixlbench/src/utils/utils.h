@@ -96,6 +96,7 @@
 
 // Backend types
 #define XFERBENCH_BACKEND_UCX "UCX"
+#define XFERBENCH_BACKEND_NVCOMP "NVCOMP"
 #define XFERBENCH_BACKEND_LIBFABRIC "LIBFABRIC"
 #define XFERBENCH_BACKEND_GDS "GDS"
 #define XFERBENCH_BACKEND_GDS_MT "GDS_MT"
@@ -295,6 +296,12 @@ public:
     /* Parallel workers split iterations across both CPU and Device API. */
     static int
     workerNum();
+
+    /* Compressed transfers through the NVCOMP backend, which uses UCX as its transport. */
+    static bool
+    usesCompBackend() {
+        return backend == XFERBENCH_BACKEND_NVCOMP;
+    }
     static std::string doca_memos_device_name;
     static int doca_memos_num_tasks;
     static std::string doca_memos_nguid;
@@ -399,6 +406,8 @@ struct xferBenchStats {
     xferMetricStats prepare_duration;
     xferMetricStats post_duration;
     xferMetricStats transfer_duration;
+    uint64_t logical_bytes = 0;
+    uint64_t payload_bytes = 0;
 
     void
     clear();

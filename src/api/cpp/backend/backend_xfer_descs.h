@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <type_traits>
 #include <variant>
 
 #include "common/nixl_log.h"
@@ -299,14 +300,22 @@ public:
     template<typename impl>
     [[nodiscard]] nixlXferPrepResult
     forEach(impl &&desc_impl, nixl_strided_side_t side) const {
-        return source_.forEach(desc_impl, side);
+        return std::visit(
+            [&](const auto &src) {
+                if constexpr (std::is_same_v<std::decay_t<decltype(src)>, nixlIndexDescs>) {
+                    return src.forEach(desc_impl, side);
+                } else {
+                    return src.forEach(desc_impl);
+                }
+            },
+            source_);
     }
 
 private:
     const std::variant<nixlIndexDescs, nixlListDescs> source_;
 };
 
-template<nixl_strided_side_t side, typename impl>
+template<typename impl>
 nixlXferPrepResult
 nixlListDescs::forEach(impl &desc_impl) const {
     if (localList_.isEmpty() || localList_.descCount() != remoteList_.descCount()) {
@@ -337,7 +346,7 @@ nixlListDescs::forEach(impl &desc_impl) const {
     return {.status = NIXL_SUCCESS, .descCount = count, .totalBytes = bytes};
 }
 
-template<typename impl>
+template<nixl_strided_side_t side, typename impl>
 nixlXferPrepResult
 nixlIndexDescs::mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
                              const nixl_meta_stride_dlist_t &remote_descs,

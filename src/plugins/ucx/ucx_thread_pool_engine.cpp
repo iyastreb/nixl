@@ -25,12 +25,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <latch>
 #include <mutex>
 #include <optional>
 #include <ostream>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/container/inlined_vector.h"
 
@@ -566,8 +571,21 @@ nixlUcxThreadPoolEngine::sendXferRange(const nixl_xfer_op_t &operation,
     const size_t num_chunks = comp_handle->getNumChunks();
     NIXL_TRACE << "sending " << *comp_handle;
 
+    // NIXL_UCX_SPLIT_TRACE=1: per chunk, when its thread started it and how long the post took
+    static const bool split_trace = [] {
+        const char *value = std::getenv("NIXL_UCX_SPLIT_TRACE");
+        return value != nullptr && value[0] == '1';
+    }();
+    const auto trace_ms = [](auto from, auto to) {
+        return std::chrono::duration<double, std::milli>(to - from).count();
+    };
+    const auto dispatch_time = std::chrono::steady_clock::now();
+    std::vector<double> start_ms(split_trace ? num_chunks : 0);
+    std::vector<double> post_ms(split_trace ? num_chunks : 0);
+
     const nixl_status_t status = execute([&](nixlUcxDedicatedWorker &worker) {
         const size_t i = worker.getId() - getSharedWorkersSize();
+        const auto start_time = std::chrono::steady_clock::now();
         nixlUcxChunkBackendReqH *chunk_handle = comp_handle->startChunk(i, &worker);
 
         const size_t chunk_start = start_idx + i * batch_size / num_chunks;
@@ -581,6 +599,10 @@ nixlUcxThreadPoolEngine::sendXferRange(const nixl_xfer_op_t &operation,
 #endif
             const nixl_status_t ret = nixlUcxEngine::sendXferRange(
                 operation, local, remote, remote_agent, chunk_handle, chunk_start, chunk_end);
+            if (split_trace) {
+                start_ms[i] = trace_ms(dispatch_time, start_time);
+                post_ms[i] = trace_ms(start_time, std::chrono::steady_clock::now());
+            }
             if (ret != NIXL_SUCCESS) {
                 chunk_handle->complete(ret);
             } else {
@@ -593,6 +615,21 @@ nixlUcxThreadPoolEngine::sendXferRange(const nixl_xfer_op_t &operation,
             throw;
         }
     });
+
+    if (split_trace) {
+        std::string line = "[nixl-split] chunks=" + std::to_string(num_chunks) +
+            " descs=" + std::to_string(batch_size) + " total_ms=" +
+            std::to_string(trace_ms(dispatch_time, std::chrono::steady_clock::now())) + " start_ms=";
+        for (size_t i = 0; i < num_chunks; ++i) {
+            line += (i ? "," : "") + std::to_string(start_ms[i]);
+        }
+        line += " post_ms=";
+        for (size_t i = 0; i < num_chunks; ++i) {
+            line += (i ? "," : "") + std::to_string(post_ms[i]);
+        }
+        line += "\n";
+        std::fputs(line.c_str(), stderr);
+    }
 
     NIXL_TRACE << "sent " << *comp_handle << " with status: " << status;
     // A failed submission can leave other chunks in progress.
